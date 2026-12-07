@@ -16,8 +16,18 @@
     <span id="loginText"></span>
     <button id="loginBtn" type="button">Allow Twitch chat</button>
   </div>
+  <div id="picker" class="picker" role="dialog" aria-label="Emotes" hidden>
+    <div class="phead"><input id="emoteSearch" type="search" placeholder="Search emotes" aria-label="Search emotes" autocomplete="off" spellcheck="false"></div>
+    <div id="emoteNote" class="pnote" hidden>
+      <span id="emoteNoteText"></span>
+      <button id="emoteAllow" type="button" hidden>Allow your emotes</button>
+      <button id="emoteRetry" type="button" hidden>Retry</button>
+    </div>
+    <div id="emoteList" class="plist"></div>
+  </div>
   <form id="form" class="form" autocomplete="off">
     <input id="input" type="text" maxlength="500" placeholder="Send a message" aria-label="Send a message">
+    <button id="emoteBtn" type="button" class="emotebtn" aria-label="Emotes" aria-haspopup="dialog" aria-expanded="false" title="Emotes" hidden>☺</button>
     <button id="send" type="submit">Chat</button>
   </form>
   <script src="twitch-chat.js"></script>

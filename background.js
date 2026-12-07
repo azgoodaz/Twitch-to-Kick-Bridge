@@ -8,7 +8,7 @@ const cache = new Map(); // login -> { at, value }
 const HANDLERS = {
   LOOKUP: (m) => lookup(m.login),               // content script (single channel)
   START_SCAN: (m) => startScan(m),               // popup: first load or the refresh button
-  TWITCH_LOGIN: (m) => twitchLogin({ chat: Boolean(m && m.chat) }), // popup / settings / chat page: connect Twitch (chat: also ask to read+send chat)
+  TWITCH_LOGIN: (m) => twitchLogin({ chat: Boolean(m && m.chat), emotes: Boolean(m && m.emotes) }), // popup / settings / chat page: connect Twitch (chat: also read+send chat; emotes: also read the emotes you can use)
   OPEN_DIAGNOSTICS: () => chrome.tabs.create({ url: chrome.runtime.getURL("options.html#diagnostics") }).then(() => ({ ok: true })), // Kick page: "Not loading? See why"
   OPEN_CHAT_WINDOW: (m) => openChatWindow(m.login, m.style),         // Kick page: "Pop out" the Twitch chat (in the chosen style)
   TWITCH_LOGOUT: () => twitchLogout(),           // settings / popup: log out of Twitch
@@ -17,6 +17,8 @@ const HANDLERS = {
   CLEAR_CACHE: () => clearCache(),               // settings > Diagnostics
   CHECK_FAVORITES: () => checkFavorites(),       // settings > Favorites: "Check now"
   SET_OVERRIDE: (m) => setOverride(m.login, m.verdict), // "not them" / "it's them" / undo
+  SET_ALIAS: (m) => setAlias(m.login, m.slug),         // "their Kick username is really ..." (popup, Settings > Usernames)
+  REMOVE_ALIAS: (m) => removeAlias(m.login),
   IMPORT_BACKUP: (m) => importBackup(m.data, { dryRun: Boolean(m.dryRun) }), // settings > Backup (dryRun = preview only)
   TEST_NOTIFICATION: () => testNotification(),   // settings > Favorites
   LOG_ERROR: (m) => recordError(m.source, m.message).then(() => ({ ok: true })), // popup -> diagnostics
@@ -294,9 +296,10 @@ async function lookup(login) {
   if (!c.kickId || !c.kickSecret) return { error: "NO_CREDENTIALS" };
   const hasTwitch = Boolean(c.twitchId && c.twitchSecret);
 
+  const alias = aliasOf((await chrome.storage.local.get("kickAliases")).kickAliases, login);
   const [tw, kick] = await Promise.all([
     hasTwitch ? twitchUser(login, c) : null,
-    kickChannel(kickSlugGuess(login), c),
+    kickChannel(alias || kickSlugGuess(login), c),
   ]);
 
   let value = { kickSlug: null };
@@ -314,6 +317,7 @@ async function lookup(login) {
     });
     value = { ...built, title: kick.stream_title || "" };
   }
+  if (alias) value = { ...value, aliasChecked: alias }; // which Kick name this answer is for
 
   cache.set(login, { at: Date.now(), value });
   return value;
@@ -324,6 +328,28 @@ function kickSlugGuess(login) {
   return login.replace(/_/g, "-");
 }
 
+// ---------- Kick usernames you set yourself ----------
+// The automatic match guesses the Kick channel from the Twitch name, which is wrong when the two differ (loochytv on Twitch,
+// loochy on Kick). storage.kickAliases = { twitchLogin: { slug, at } } says what a streamer's Kick channel really is. Every lookup
+// uses it instead of the guess, and saving one also counts as "it's them" for that channel.
+const MAX_ALIASES = 500;
+// What you typed or pasted -> a Kick channel name, or "" if it can't be one ("https://kick.com/Loochy/videos" -> "loochy").
+function normalizeKickName(raw) {
+  let s = String(raw ?? "").trim().toLowerCase();
+  s = s.replace(/^https?:\/\//, "").replace(/^(www\.)?kick\.com\//, "").replace(/^@/, "");
+  s = s.split(/[/?#]/)[0]; // an address: keep just the channel ("loochy/videos" -> "loochy"). Spaces stay, and fail below
+  s = s.replace(/_/g, "-"); // Kick channel names use hyphens where usernames have underscores
+  return /^[a-z0-9][a-z0-9-]{0,39}$/.test(s) ? s : "";
+}
+// Same for a Twitch name ("https://twitch.tv/LoochyTV", "@loochytv" -> "loochytv").
+function normalizeTwitchLogin(raw) {
+  let s = String(raw ?? "").trim().toLowerCase();
+  s = s.replace(/^https?:\/\//, "").replace(/^(www\.)?twitch\.tv\//, "").replace(/^@/, "");
+  s = s.split(/[/?#]/)[0];
+  return LOGIN_RE.test(s) && s !== "__proto__" ? s : "";
+}
+const aliasOf = (aliases, login) => (aliases && own(aliases, login) && aliases[login] && aliases[login].slug) || null;
+
 // ---------- Twitch user login (for the followed-streamers list) ----------
 // Implicit grant via chrome.identity. Requires the redirect URL shown on the
 // options page to be added to your Twitch app's "OAuth Redirect URLs".
@@ -332,13 +358,16 @@ function kickSlugGuess(login) {
 // permissions, asked for only when you choose to allow it. Once granted they're kept on later logins, so reconnecting
 // from the popup can't quietly drop them.
 const CHAT_SCOPES = ["chat:read", "chat:edit"];
+// The emote picker can show the emotes YOU can use (subscriptions, follower emotes, other channels) only with this. Optional, like chat.
+const EMOTE_SCOPE = "user:read:emotes";
 
-async function twitchLogin({ chat = false } = {}) {
+async function twitchLogin({ chat = false, emotes = false } = {}) {
   const c = await getCreds();
   if (!c.twitchId) throw new Error("Add your Twitch Client ID in settings first.");
   const { twitchUser: prev } = await chrome.storage.local.get("twitchUser");
   const hadChat = CHAT_SCOPES.every((s) => prev?.scopes?.includes(s));
-  const scopes = ["user:read:follows", ...(chat || hadChat ? CHAT_SCOPES : [])];
+  const hadEmotes = Boolean(prev?.scopes?.includes(EMOTE_SCOPE));
+  const scopes = ["user:read:follows", ...(chat || hadChat ? CHAT_SCOPES : []), ...(emotes || hadEmotes ? [EMOTE_SCOPE] : [])];
 
   const state = crypto.randomUUID();
   const authUrl =
@@ -387,8 +416,11 @@ async function lookupLite(login, twOrBio, force = false) {
   login = String(login || "").toLowerCase();
   const tw = typeof twOrBio === "string" ? { bio: twOrBio } : twOrBio || {}; // { bio, img, type } from Twitch
   const key = `kc:${login}`;
-  const stored = (await chrome.storage.local.get(key))[key];
-  if (stored && !force) {
+  const got = await chrome.storage.local.get([key, "kickAliases"]);
+  const stored = got[key];
+  const alias = aliasOf(got.kickAliases, login);
+  // A saved answer only counts if it was for the SAME Kick name we'd look up now (you may have just set or changed it).
+  if (stored && !force && (stored.value.aliasChecked || null) === alias) {
     const ttl = stored.value.kickSlug ? FOUND_TTL : MISS_TTL;
     if (Date.now() - stored.at < ttl) return stored.value;
   }
@@ -398,12 +430,12 @@ async function lookupLite(login, twOrBio, force = false) {
 
   let kick;
   try {
-    kick = await kickChannel(kickSlugGuess(login), c);
+    kick = await kickChannel(alias || kickSlugGuess(login), c);
   } catch (e) {
     if (String(e.message).includes("RATE_LIMIT")) throw e; // not cached: we stopped early
     await recordError("Kick lookup", e);
     // Remember the failure for a while so every popup open doesn't retry it.
-    const failed = { kickSlug: null, failed: true };
+    const failed = { kickSlug: null, failed: true, ...(alias ? { aliasChecked: alias } : {}) };
     await chrome.storage.local.set({ [key]: { at: Date.now(), value: failed } });
     return failed;
   }
@@ -411,6 +443,7 @@ async function lookupLite(login, twOrBio, force = false) {
   if (kick?.slug) {
     value = await buildKickValue({ login, kick, tw, prev: stored?.value?.kickSlug ? stored.value : undefined });
   }
+  if (alias) value = { ...value, aliasChecked: alias };
   await chrome.storage.local.set({ [key]: { at: Date.now(), value } });
   return value;
 }
@@ -863,7 +896,7 @@ async function noteRateLimit(err) {
 // Everything here can be re-fetched. Logins, credentials and settings are kept.
 const CACHE_KEYS = [
   "followsCache", "followCount", "scanState", "scanItems", "scanIndex", "scanLive", "scanTotal",
-  "kickToken", "twitchToken", "errorLog", "rateLimit", "favState", "favCheck", "autoCheck", "kickIndex", "kickChatDetect", "twitchEmbedProbe", "kickPolicy",
+  "kickToken", "twitchToken", "errorLog", "rateLimit", "favState", "favCheck", "autoCheck", "kickIndex", "kickChatDetect", "twitchEmbedProbe", "kickPolicy", "twitchEmbedStart", "twitchChatFrame", "watcherSeen",
 ];
 
 async function clearCache() {
@@ -1176,11 +1209,54 @@ async function autoRefresh() {
 // ---------- Your corrections ("not them" / "it's them") ----------
 // storage.kickOverrides = { login: "yes" | "not" }. They survive Clear cache: they're
 // your decisions, not cached data. Marking someone "not them" also un-stars them.
+// Look one streamer up again right now (after their Kick name changed).
+async function recheckNow(login) {
+  try {
+    const { followsCache } = await chrome.storage.local.get("followsCache");
+    const f = (followsCache?.list || []).find((x) => x.login === login);
+    return await lookupLite(login, f && { bio: f.bio, img: f.img, type: f.type }, true);
+  } catch (e) {
+    return null; // rate-limited or offline: the next check will pick it up
+  }
+}
+
+// "Their Kick username is really <slug>". Also counts as "it's them" for that channel.
+async function setAlias(loginRaw, slugRaw) {
+  const login = normalizeTwitchLogin(loginRaw);
+  if (!login) return { ok: false, error: "That isn't a valid Twitch username." };
+  const slug = normalizeKickName(slugRaw);
+  if (!slug) return { ok: false, error: "That doesn't look like a Kick username (letters, numbers and hyphens)." };
+  const s = await chrome.storage.local.get(["kickAliases", "kickOverrides", "kickOverrideTimes"]);
+  const aliases = s.kickAliases || {};
+  if (!own(aliases, login) && Object.keys(aliases).length >= MAX_ALIASES) return { ok: false, error: `You can set up to ${MAX_ALIASES} usernames.` };
+  aliases[login] = { slug, at: Date.now() };
+  const kickOverrides = s.kickOverrides || {}, kickOverrideTimes = s.kickOverrideTimes || {};
+  kickOverrides[login] = "yes";
+  delete kickOverrideTimes[login]; // a name you typed is settled: no Undo window here (Settings > Usernames has Remove)
+  cache.delete(login);
+  await chrome.storage.local.set({ kickAliases: aliases, kickOverrides, kickOverrideTimes });
+  const v = await recheckNow(login); // the answer for the OLD name is ignored (aliasChecked), so this fetches the new one
+  return { ok: true, login, slug, found: v ? Boolean(v.kickSlug) : null, live: Boolean(v && v.isLive) };
+}
+async function removeAlias(loginRaw) {
+  const login = normalizeTwitchLogin(loginRaw);
+  if (!login) return { ok: false, error: "That isn't a valid Twitch username." };
+  const { kickAliases = {}, kickOverrides = {}, kickOverrideTimes = {} } = await chrome.storage.local.get(["kickAliases", "kickOverrides", "kickOverrideTimes"]);
+  if (!own(kickAliases, login)) return { ok: true, removed: false };
+  delete kickAliases[login];
+  delete kickOverrides[login]; // the "it's them" that came with the name goes too: back to the automatic result
+  delete kickOverrideTimes[login];
+  cache.delete(login);
+  await chrome.storage.local.set({ kickAliases, kickOverrides, kickOverrideTimes });
+  await recheckNow(login);
+  return { ok: true, removed: true };
+}
+
 async function setOverride(login, verdict) {
   login = String(login || "").toLowerCase();
   if (login === "__proto__") return { ok: false };
-  const { kickOverrides = {}, kickOverrideTimes = {}, favorites = [] } =
-    await chrome.storage.local.get(["kickOverrides", "kickOverrideTimes", "favorites"]);
+  const { kickOverrides = {}, kickOverrideTimes = {}, favorites = [], kickAliases = {} } =
+    await chrome.storage.local.get(["kickOverrides", "kickOverrideTimes", "favorites", "kickAliases"]);
   if (verdict === "yes" || verdict === "not") kickOverrides[login] = verdict;
   else delete kickOverrides[login];
   // "It's them" gets a short Undo window; the time is what the popup/page use to retire the Undo link.
@@ -1189,7 +1265,11 @@ async function setOverride(login, verdict) {
   for (const l of Object.keys(kickOverrideTimes)) if (kickOverrides[l] !== "yes") delete kickOverrideTimes[l];
   const update = { kickOverrides, kickOverrideTimes };
   if (verdict === "not" && favorites.includes(login)) update.favorites = favorites.filter((l) => l !== login);
+  // A Kick name you set says "this IS their channel", so "not them" or undo takes it back too.
+  const hadAlias = verdict !== "yes" && own(kickAliases, login);
+  if (hadAlias) { delete kickAliases[login]; update.kickAliases = kickAliases; cache.delete(login); }
   await chrome.storage.local.set(update);
+  if (hadAlias && verdict === null) await recheckNow(login); // undo: look the automatic name up again
   return { ok: true };
 }
 
@@ -1224,7 +1304,7 @@ async function importBackup(data, { dryRun = false } = {}) {
   const hasCorrections = src !== undefined;
   if (version === 1 || hasCorrections) {
     if (!src || typeof src !== "object" || Array.isArray(src)) throw new Error("This export has no corrections in it.");
-  } else if (data.favorites === undefined && data.settings === undefined) {
+  } else if (data.favorites === undefined && data.settings === undefined && data.aliases === undefined) {
     throw new Error("This backup has nothing in it.");
   }
   const entries = hasCorrections ? Object.entries(src) : [];
@@ -1232,6 +1312,7 @@ async function importBackup(data, { dryRun = false } = {}) {
 
   const out = {
     added: 0, updated: 0, unchanged: 0, skipped: 0,         // corrections
+    aliasesRestored: null, aliasesAdded: 0, aliasesUpdated: 0, aliasesUnchanged: 0, aliasesSkipped: 0, // usernames you set (null = not in the file)
     favoritesRestored: null, favoritesSkipped: 0,           // null = not in the file
     settingsRestored: null, settingsSkipped: 0,
     warnings: [],
@@ -1257,6 +1338,36 @@ async function importBackup(data, { dryRun = false } = {}) {
   if (hasCorrections) {
     update.kickOverrides = kickOverrides;
     update.kickOverrideTimes = kickOverrideTimes;
+  }
+
+  // ---- Kick usernames you set (merged: a name in the file replaces yours for that streamer)
+  const staleKeys = [];
+  if (data.aliases !== undefined) {
+    if (!data.aliases || typeof data.aliases !== "object" || Array.isArray(data.aliases)) {
+      out.warnings.push("The usernames in this file aren't valid, so they were ignored.");
+    } else {
+      const aEntries = Object.entries(data.aliases);
+      if (aEntries.length > MAX_ALIASES) throw new Error(`Too many usernames (the limit is ${MAX_ALIASES}).`);
+      const { kickAliases = {} } = await chrome.storage.local.get("kickAliases");
+      let n = 0;
+      for (const [raw, slugRaw] of aEntries) {
+        const login = String(raw).trim().toLowerCase();
+        const slug = typeof slugRaw === "string" ? normalizeKickName(slugRaw) : "";
+        if (!validLogin(login) || !slug || (!own(kickAliases, login) && Object.keys(kickAliases).length >= MAX_ALIASES)) { out.aliasesSkipped++; continue; }
+        if (!own(kickAliases, login)) out.aliasesAdded++;
+        else if (kickAliases[login].slug !== slug) out.aliasesUpdated++;
+        else out.aliasesUnchanged++;
+        kickAliases[login] = { slug, at: Date.now() };
+        kickOverrides[login] = "yes"; // a name you set is "it's them"
+        delete kickOverrideTimes[login];
+        staleKeys.push(`kc:${login}`);
+        n++;
+      }
+      out.aliasesRestored = n;
+      update.kickAliases = kickAliases;
+      update.kickOverrides = kickOverrides;
+      update.kickOverrideTimes = kickOverrideTimes;
+    }
   }
 
   // ---- favorites (replace), never including anyone you've said isn't them
@@ -1296,7 +1407,11 @@ async function importBackup(data, { dryRun = false } = {}) {
     }
   }
 
-  if (!dryRun) await chrome.storage.local.set(update);
+  if (!dryRun) {
+    await chrome.storage.local.set(update);
+    if (staleKeys.length) await chrome.storage.local.remove(staleKeys); // their old answers were for the old guess
+    for (const k of staleKeys) cache.delete(k.slice(3));
+  }
   return out;
 }
 
@@ -1400,13 +1515,31 @@ function embedSeen(status, headers) {
   return { status, xfo: headerValues(headers, "x-frame-options").join(", ").slice(0, 60), frameAncestors: ancestors.join(" | ").slice(0, 200), coep: first("cross-origin-embedder-policy").slice(0, 60),
     corp: first("cross-origin-resource-policy").slice(0, 60), coop: first("cross-origin-opener-policy").slice(0, 60), type: first("content-type").split(";")[0].slice(0, 40), location: first("location").slice(0, 120) };
 }
+// The request STARTING, apart from how it ends: tells "Chrome never sent it" from "sent it, nothing came back".
+async function noteEmbedStart(d) {
+  let u;
+  try { u = new URL(d.url); } catch (e) { return; }
+  const m = /^\/embed\/([^/]+)\/chat$/.exec(u.pathname);
+  if (!m) return;
+  await chrome.storage.local.set({ twitchEmbedStart: { at: Date.now(), channel: decodeURIComponent(m[1]).toLowerCase(), type: d.type || "", frameId: d.frameId, parentFrameId: d.parentFrameId, tabId: d.tabId, initiator: d.initiator || "", method: d.method || "GET" } });
+}
+// A watcher that fails must say so, not stay silent.
+function reportWatcherError(e) {
+  console.debug("[Kick Bridge] watcher error", e);
+  try { chrome.storage.local.set({ twitchEmbedProbe: { at: Date.now(), channel: "", parent: "", verdict: "watcher-error", error: String((e && e.message) || e).slice(0, 200) } }); } catch (e2) { /* nothing more to do */ }
+}
+// Proof the watcher is alive: the last time it saw a Kick page (at most one write every two minutes).
+async function noteKickSeen() {
+  const { watcherSeen } = await chrome.storage.local.get("watcherSeen");
+  if (!watcherSeen || Date.now() - watcherSeen.kickAt > 120_000) await chrome.storage.local.set({ watcherSeen: { kickAt: Date.now() } });
+}
 async function recordEmbed(d, result) {
   if (result.verdict === "redirect" || result.verdict === "aborted") return;
   let u;
   try { u = new URL(d.url); } catch (e) { return; }
   const m = /^\/embed\/([^/]+)\/chat$/.exec(u.pathname);
   if (!m) return;
-  const probe = { at: Date.now(), channel: decodeURIComponent(m[1]).toLowerCase(), parent: u.searchParams.get("parent") || "", ...result };
+  const probe = { at: Date.now(), channel: decodeURIComponent(m[1]).toLowerCase(), parent: u.searchParams.get("parent") || "", type: d.type || "", ...result };
   await chrome.storage.local.set({ twitchEmbedProbe: probe });
   if (d.tabId >= 0 && chrome.tabs && chrome.tabs.sendMessage) { // tell that Kick page, so its panel can say what happened
     try { chrome.tabs.sendMessage(d.tabId, { type: "TWITCH_EMBED_RESULT", channel: probe.channel, verdict: probe.verdict, status: probe.status || 0 }).catch(() => {}); } catch (e) { /* the page has gone */ }
@@ -1444,12 +1577,21 @@ async function syncCoepFix() {
   let ok = true;
   try {
     const has = (await chrome.declarativeNetRequest.getDynamicRules()).some((r) => r.id === COEP_RULE_ID);
-    if (want && !has) await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: [COEP_RULE_ID], addRules: [COEP_RULE] });
+    if (want && !has) {
+      await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: [COEP_RULE_ID], addRules: [COEP_RULE] });
+      tellKickPagesFixReady(); // a frame loaded a moment BEFORE the rule existed was blocked: load it again
+    }
     if (!want && has) await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: [COEP_RULE_ID] });
   } catch (e) { ok = false; console.debug("[Kick Bridge] couldn't adjust the chat frame rule", e); }
   if (!kickPolicy) return;
   const fix = !kickPolicy.coep ? "not-needed" : !showTwitchChat ? "off" : ok ? "installed" : "failed";
   if (kickPolicy.fix !== fix) await chrome.storage.local.set({ kickPolicy: { ...kickPolicy, fix } });
+}
+async function tellKickPagesFixReady() {
+  try {
+    if (!chrome.tabs || !chrome.tabs.query) return;
+    for (const t of await chrome.tabs.query({ url: ["https://kick.com/*", "https://www.kick.com/*"] })) chrome.tabs.sendMessage(t.id, { type: "COEP_FIX_READY" }).catch(() => {});
+  } catch (e) { /* no Kick tabs open */ }
 }
 async function recordKickPolicy(p) {
   const { kickPolicy: prev } = await chrome.storage.local.get("kickPolicy");
@@ -1462,15 +1604,19 @@ syncCoepFix(); // after a browser restart
 
 if (chrome.webRequest && chrome.webRequest.onHeadersReceived) {
   const parentOf = (url) => { try { return new URL(url).searchParams.get("parent") || ""; } catch (e) { return ""; } };
-  const EMBED_FILTER = { urls: ["https://www.twitch.tv/embed/*"], types: ["sub_frame"] };
-  chrome.webRequest.onHeadersReceived.addListener(async (d) => {
+  // Every request type for the chat address: if Chrome files the frame under another type we still see it.
+  const EMBED_FILTER = { urls: ["https://www.twitch.tv/embed/*"] };
+  const guard = (fn) => (d) => { try { const r = fn(d); if (r && r.catch) r.catch(reportWatcherError); } catch (e) { reportWatcherError(e); } };
+  if (chrome.webRequest.onBeforeRequest) chrome.webRequest.onBeforeRequest.addListener(guard(noteEmbedStart), EMBED_FILTER);
+  chrome.webRequest.onHeadersReceived.addListener(guard(async (d) => {
     const { kickPolicy } = await chrome.storage.local.get("kickPolicy");
-    recordEmbed(d, { ...analyzeEmbedResponse({ status: d.statusCode, headers: d.responseHeaders, parent: parentOf(d.url), kickPolicy }), seen: embedSeen(d.statusCode, d.responseHeaders) });
-  }, EMBED_FILTER, ["responseHeaders"]);
-  chrome.webRequest.onErrorOccurred.addListener((d) => recordEmbed(d, analyzeEmbedError(d.error)), EMBED_FILTER);
+    await recordEmbed(d, { ...analyzeEmbedResponse({ status: d.statusCode, headers: d.responseHeaders, parent: parentOf(d.url), kickPolicy }), seen: embedSeen(d.statusCode, d.responseHeaders) });
+  }), EMBED_FILTER, ["responseHeaders"]);
+  chrome.webRequest.onErrorOccurred.addListener(guard((d) => recordEmbed(d, analyzeEmbedError(d.error))), EMBED_FILTER);
   // Kick's own page (just its policy headers, nothing else about it)
-  chrome.webRequest.onHeadersReceived.addListener((d) => {
+  chrome.webRequest.onHeadersReceived.addListener(guard((d) => {
     let host = ""; try { host = new URL(d.url).hostname; } catch (e) { return; }
-    recordKickPolicy({ host, ...analyzeKickPolicy(d.responseHeaders) });
-  }, { urls: ["https://kick.com/*", "https://www.kick.com/*"], types: ["main_frame"] }, ["responseHeaders"]);
+    noteKickSeen();
+    return recordKickPolicy({ host, ...analyzeKickPolicy(d.responseHeaders) });
+  }), { urls: ["https://kick.com/*", "https://www.kick.com/*"], types: ["main_frame"] }, ["responseHeaders"]);
 }

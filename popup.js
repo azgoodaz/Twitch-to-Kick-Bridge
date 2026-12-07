@@ -5,6 +5,7 @@ const FOLLOWS_TTL = 60 * 60 * 1000;          // your follow list: 1 hour
 const MISS_TTL = 7 * 24 * 60 * 60 * 1000;    // "not on Kick": 1 week
 
 const MAX_FAVS = 10;
+let aliases = {};       // Kick usernames you set: twitch login -> { slug }; storage.kickAliases
 let overrides = {};     // your corrections: login -> "yes" (it's them) | "not" (not them); storage.kickOverrides
 let overrideTimes = {}; // when you clicked "It's them" (login -> ms); storage.kickOverrideTimes
 const RECENT_CONFIRM_MS = 5 * 60 * 1000; // "Undo" and "you confirmed this match" show for this long, then retire
@@ -469,19 +470,60 @@ function makeRow(f) {
   const acts = document.createElement("span");
   acts.className = "acts";
   acts.hidden = true;
-  const mkAct = (label, verdict, title) => {
+  const mkAct = (label, onClick, title) => {
     const b = document.createElement("button");
     b.className = "act";
+    b.type = "button";
     b.textContent = label;
     b.title = title;
-    b.addEventListener("click", () => setOverride(f.login, verdict));
+    b.addEventListener("click", onClick);
     return b;
   };
-  const notThem = mkAct("Not them", "not", "A different person: hide this match");
-  const itsThem = mkAct("It's them", "yes", "This is the same person: confirm the match");
-  const undo = mkAct("Undo", null, "Go back to the automatic result");
-  acts.append(notThem, itsThem, undo);
-  mid.append(name, sub, acts);
+  // "Not them" asks for the right Kick username (optional); "Set Kick name" is for streamers whose Kick name is different.
+  const notThem = mkAct("Not them", () => openAliasForm(li, "not"), "A different person: hide this match, or tell us their real Kick username");
+  const itsThem = mkAct("It's them", () => setOverride(f.login, "yes"), "This is the same person: confirm the match");
+  const undo = mkAct("Undo", () => setOverride(f.login, null), "Go back to the automatic result");
+  const nameBtn = mkAct("Set Kick name", () => openAliasForm(li, "name"), "Their Kick username is different from their Twitch one");
+  acts.append(notThem, itsThem, undo, nameBtn);
+
+  // The small form for a Kick username (opened by "Not them" or "Set Kick name").
+  const form = document.createElement("form");
+  form.className = "alias";
+  form.hidden = true;
+  const hint = document.createElement("span");
+  hint.className = "hint";
+  const input = document.createElement("input");
+  input.type = "text";
+  input.placeholder = "Their Kick username";
+  input.spellcheck = false;
+  input.autocomplete = "off";
+  input.setAttribute("aria-label", `Kick username for ${f.name}`);
+  const mkBtn = (label, type) => { const b = document.createElement("button"); b.type = type; b.textContent = label; return b; };
+  const saveBtn = mkBtn("Save name", "submit"), hideBtn = mkBtn("Just hide", "button"), removeBtn = mkBtn("Remove name", "button"), cancelBtn = mkBtn("Cancel", "button");
+  const msg = document.createElement("span");
+  msg.className = "msg";
+  form.append(hint, input, saveBtn, hideBtn, removeBtn, cancelBtn, msg);
+  const closeForm = () => { form.hidden = true; msg.textContent = ""; };
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const slug = input.value.trim();
+    if (!slug) { msg.textContent = "Type their Kick username, or use Just hide."; return; }
+    saveBtn.disabled = true;
+    const res = await chrome.runtime.sendMessage({ type: "SET_ALIAS", login: f.login, slug }).catch(() => null);
+    saveBtn.disabled = false;
+    if (!res || res.ok === false) { msg.textContent = (res && res.error) || "Couldn't save that."; return; }
+    closeForm();
+    flash(aliasFlash(res));
+  });
+  hideBtn.addEventListener("click", () => { setOverride(f.login, "not"); closeForm(); });
+  removeBtn.addEventListener("click", async () => {
+    await chrome.runtime.sendMessage({ type: "REMOVE_ALIAS", login: f.login }).catch(() => {});
+    closeForm();
+    flash("Removed. Matched automatically again.");
+  });
+  cancelBtn.addEventListener("click", closeForm);
+  input.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); closeForm(); } });
+  mid.append(name, sub, acts, form);
 
   const a = document.createElement("a");
   a.className = "go";
@@ -506,7 +548,8 @@ function makeRow(f) {
   li._sub = sub;
   li._a = a;
   li._star = star;
-  li._acts = { box: acts, not: notThem, yes: itsThem, undo };
+  li._acts = { box: acts, not: notThem, yes: itsThem, undo, name: nameBtn };
+  li._form = { form, hint, input, saveBtn, hideBtn, removeBtn, msg };
   refreshRowFav(li);
   return li;
 }
@@ -543,14 +586,37 @@ async function toggleFavorite(login) {
 // Safe to call repeatedly: updates a row in place from a lookup result.
 const isRecentConfirm = (login) => Date.now() - (overrideTimes[login] || 0) < RECENT_CONFIRM_MS;
 
+// ==== alias-pure-start
+// What to say after a Kick username is saved (same wording as Settings > Usernames).
+function aliasFlash(res) {
+  if (!res || res.ok === false) return (res && res.error) || "Couldn't save that.";
+  if (res.found === true) return `Saved: kick.com/${res.slug}${res.live ? " (live now)" : ""}.`;
+  if (res.found === false) return `Saved, but there's no Kick channel called ${res.slug}. Check the spelling.`;
+  return "Saved. It's checked on the next refresh.";
+}
+// ==== alias-pure-end
+
+function openAliasForm(li, mode) {
+  const login = li.dataset.login;
+  const fm = li._form;
+  fm.form.hidden = false;
+  fm.hint.textContent = mode === "not" ? "Not them. What's their real Kick username?" : "Their Kick username:";
+  fm.input.value = (aliases[login] && aliases[login].slug) || "";
+  fm.hideBtn.hidden = mode !== "not";
+  fm.removeBtn.hidden = !(mode === "name" && aliases[login]);
+  fm.msg.textContent = "";
+  fm.input.focus();
+}
+
 function setOverride(login, verdict) {
   chrome.runtime.sendMessage({ type: "SET_OVERRIDE", login, verdict }).catch(() => {});
 }
 
-function subText(res, tier, ov, recent) {
+function subText(res, tier, ov, recent, alias) {
   if (tier === "suspected") return ["⚠ Possible impersonator", ...(res.reasons || []).slice(0, 2)].join(" · ");
   const parts = [res.isLive ? "Live on Kick" : "Offline on Kick"];
   if (res.kickVerified) parts.push("✓ Kick-verified");
+  if (alias && res.aliasChecked === alias.slug) parts.push(`as ${alias.slug} (you set this)`);
   if (ov === "yes") {
     // You vouched for it: no confidence label at all, just the clean status line.
     // (A brief "you confirmed this match" shows right after the click, alongside Undo.)
@@ -565,6 +631,7 @@ function subText(res, tier, ov, recent) {
 // Safe to call repeatedly: updates a row in place from a lookup result and your corrections.
 function applyResult(li, res) {
   const ov = overrides[li.dataset.login];
+  const al = aliases[li.dataset.login]; // a Kick username you set for this streamer, if any
   const recent = ov === "yes" && isRecentConfirm(li.dataset.login); // just confirmed: still shows Undo
   li.dataset.recent = recent ? "1" : "0";
   const matched = Boolean(res?.kickSlug);
@@ -580,7 +647,9 @@ function applyResult(li, res) {
   a.not.hidden = a.yes.hidden = !canJudge;
   a.undo.hidden = !(matched && (ov === "not" || recent)); // a settled confirmation has no Undo here (Settings still has one)
   a.undo.textContent = ov === "not" ? "Restore" : "Undo";
-  a.box.hidden = a.not.hidden && a.yes.hidden && a.undo.hidden;
+  a.name.hidden = show && !al; // for someone who is on Kick: only to change a name you set ("Not them" covers a wrong match)
+  a.name.textContent = al ? "Change Kick name" : "Set Kick name";
+  a.box.hidden = a.not.hidden && a.yes.hidden && a.undo.hidden && a.name.hidden;
 
   if (show) {
     li.classList.remove("nokick");
@@ -588,7 +657,7 @@ function applyResult(li, res) {
     li.classList.toggle("live", live);
     li.dataset.live = live ? "1" : "0";
     li.dataset.trust = String({ confirmed: 3, likely: 2, unconfirmed: 1, suspected: 0 }[tier]);
-    li._sub.textContent = subText(res, tier, ov, recent);
+    li._sub.textContent = subText(res, tier, ov, recent, al);
     li._sub.title = (res.reasons || []).join(" · ");
     li._a.href = `https://kick.com/${encodeURIComponent(res.kickSlug)}`;
     li._a.hidden = false;
@@ -599,7 +668,10 @@ function applyResult(li, res) {
     li.dataset.trust = "0";
     li._a.hidden = true;
     li._sub.title = "";
-    li._sub.textContent = matched ? "You marked this as not them" : res?.failed ? "Couldn't check — will retry later" : "Not on Kick";
+    li._sub.textContent = matched ? "You marked this as not them"
+      : res?.failed ? "Couldn't check — will retry later"
+      : al ? (res?.aliasChecked === al.slug ? `No Kick channel called ${al.slug}. Check the name` : "Checking…")
+      : "Not on Kick";
   }
   refreshRowFav(li);
 }
@@ -721,6 +793,13 @@ chrome.storage.onChanged.addListener((changes, area) => {
       favs = new Set(ch.newValue || []);
       for (const li of view.rows.values()) refreshRowFav(li);
       sortRows($("rows"));
+    } else if (key === "kickAliases") {
+      aliases = ch.newValue || {};
+      for (const [login, li] of view.rows) {
+        const r = view.results.get(login)?.value;
+        if (r) applyResult(li, r);
+      }
+      sortRows($("rows"));
     } else if (key === "kickOverrides") {
       overrides = ch.newValue || {};
       if (changes.kickOverrideTimes) overrideTimes = changes.kickOverrideTimes.newValue || {};
@@ -766,13 +845,14 @@ async function renderFromCache(list, mode = "view") {
   }
 
   // One batched read of everything saved: no per-row waiting.
-  const stored = await chrome.storage.local.get([...list.map((f) => `kc:${f.login}`), "scanState", "favorites", "kickOverrides", "kickOverrideTimes"]);
+  const stored = await chrome.storage.local.get([...list.map((f) => `kc:${f.login}`), "scanState", "favorites", "kickOverrides", "kickOverrideTimes", "kickAliases"]);
   if (myRun !== runId) return;
   scan = stored.scanState || null;
   updateSpinner(); // opened while a check is already running? the icon spins
   favs = new Set(stored.favorites || []);
   overrides = stored.kickOverrides || {};
   overrideTimes = stored.kickOverrideTimes || {};
+  aliases = stored.kickAliases || {};
 
   const ul = $("rows");
   ul.textContent = "";

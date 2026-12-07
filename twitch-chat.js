@@ -126,6 +126,59 @@ const LOGIN_PROMPTS = {
   "rejected": "Read-only. Twitch rejected the login: allow Twitch chat again.",
 };
 const loginPrompt = (reason) => LOGIN_PROMPTS[reason] || LOGIN_PROMPTS["no-login"];
+
+// ---- the emote picker
+const EMOTE_RENDER_CAP = 150; // per section; the search box narrows the rest
+const EMOTE_MAX_PAGES = 10;   // pages of "your emotes" (can be thousands)
+// Twitch's list -> what we need. Ids and names are checked, since they end up in addresses and on screen.
+function parseEmoteList(json) {
+  const data = json && Array.isArray(json.data) ? json.data : [];
+  return data.filter((e) => e && typeof e.id === "string" && /^[A-Za-z0-9_]+$/.test(e.id) && typeof e.name === "string" && e.name && e.name.length <= 40 && !/\s/.test(e.name))
+    .map((e) => ({ id: e.id, name: e.name, type: String(e.emote_type || ""), owner: String(e.owner_id || "") }));
+}
+const isGlobalEmote = (e) => e.type === "globals" || e.type === "smilies";
+// Sections to show. With "your emotes" (permission given): exactly what you can use here, split into this channel / global / other channels.
+// Without it: this channel's emotes and the global ones (some of the channel's may need a subscription).
+function groupEmotes({ global, channel, mine, roomId }) {
+  const seen = new Set();
+  const take = (list) => list.slice().sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" })).filter((e) => !seen.has(e.id) && seen.add(e.id));
+  const ch = mine ? mine.filter((e) => e.owner === String(roomId)) : channel;
+  const gl = mine ? [...global, ...mine.filter(isGlobalEmote)] : global;
+  const other = mine ? mine.filter((e) => e.owner !== String(roomId) && !isGlobalEmote(e)) : [];
+  const out = [];
+  for (const [key, title, list] of [["channel", "This channel", ch], ["global", "Global", gl], ["other", "Your other emotes", other]]) {
+    const emotes = take(list);
+    if (emotes.length) out.push({ key, title, emotes });
+  }
+  return out;
+}
+function filterEmotes(sections, query) {
+  const q = String(query || "").trim().toLowerCase();
+  return sections.map((s) => ({ ...s, emotes: q ? s.emotes.filter((e) => e.name.toLowerCase().includes(q)) : s.emotes })).filter((s) => s.emotes.length);
+}
+// Put an emote's name into the message at the cursor, with a space either side where one is needed.
+function insertEmote(value, start, end, name, max = MAX_LENGTH) {
+  const before = value.slice(0, start), after = value.slice(end);
+  const lead = before && !/\s$/.test(before) ? " " : "";
+  const trail = after && /^\s/.test(after) ? "" : " ";
+  const next = before + lead + name + trail + after;
+  if (next.length > max) return { ok: false, value, cursor: end };
+  return { ok: true, value: next, cursor: (before + lead + name + trail).length };
+}
+// Which words of a message are emotes you have? In Twitch's own tag format ("25:0-4,12-16/1902:6-10"), so your message shows the images too.
+// Names are case-sensitive, as on Twitch.
+function emotesTagFromNames(text, byName) {
+  const cps = Array.from(String(text)), found = {};
+  for (let i = 0; i < cps.length;) {
+    if (/\s/.test(cps[i])) { i++; continue; }
+    let j = i;
+    while (j < cps.length && !/\s/.test(cps[j])) j++;
+    const id = byName.get(cps.slice(i, j).join(""));
+    if (id) (found[id] ||= []).push(`${i}-${j - 1}`);
+    i = j;
+  }
+  return Object.entries(found).map(([id, r]) => `${id}:${r.join(",")}`).join("/");
+}
 // ==== chat-pure-end
 
 // ==== chat-net-start
@@ -228,6 +281,29 @@ class IrcClient {
   }
   close() { this.closed = true; this.clearT(this.timer); const w = this.ws; this.ws = null; if (w) w.close(); }
 }
+// The emotes for the picker: global and this channel's (any login), and yours (needs the optional permission). Pieces that fail are reported, not fatal.
+async function fetchEmoteSets(fetchFn, clientId, token, { roomId, userId, hasScope }) {
+  const headers = { Authorization: `Bearer ${token}`, "Client-Id": clientId };
+  const get = async (url) => { const r = await fetchFn(url, { headers }); if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); };
+  const out = { global: [], channel: [], mine: null, errors: [] };
+  const attempt = async (label, fn) => { try { return await fn(); } catch (e) { out.errors.push(`${label}: ${e.message}`); return undefined; } };
+  out.global = (await attempt("global emotes", async () => parseEmoteList(await get("https://api.twitch.tv/helix/chat/emotes/global")))) || [];
+  if (roomId) out.channel = (await attempt("channel emotes", async () => parseEmoteList(await get(`https://api.twitch.tv/helix/chat/emotes?broadcaster_id=${encodeURIComponent(roomId)}`)))) || [];
+  if (hasScope && userId) {
+    out.mine = (await attempt("your emotes", async () => {
+      const all = [];
+      let after = "";
+      for (let page = 0; page < EMOTE_MAX_PAGES; page++) {
+        const j = await get(`https://api.twitch.tv/helix/chat/emotes/user?user_id=${encodeURIComponent(userId)}${roomId ? `&broadcaster_id=${encodeURIComponent(roomId)}` : ""}${after ? `&after=${encodeURIComponent(after)}` : ""}`);
+        all.push(...parseEmoteList(j));
+        after = j && j.pagination && j.pagination.cursor;
+        if (!after) break;
+      }
+      return all;
+    })) || null; // failed: fall back to the public lists
+  }
+  return out;
+}
 // ==== chat-net-end
 
 function main() {
@@ -248,6 +324,98 @@ function main() {
 
   let client = null, creds = null, token = null, clientId = null, badges = new Map(), roomId = null;
   let badgesFor = null; // the login the current badge list was fetched with
+  // ---- emote picker
+  const picker = $("picker"), emoteBtn = $("emoteBtn"), emoteSearch = $("emoteSearch"), emoteList = $("emoteList");
+  const emoteNote = $("emoteNote"), emoteNoteText = $("emoteNoteText"), emoteAllow = $("emoteAllow"), emoteRetry = $("emoteRetry");
+  let userId = null, hasEmoteScope = false, pickerOpen = false;
+  let emoteState = { key: null, status: "idle", sections: [], byName: new Map(), errors: [], mineOk: false };
+  const emoteKey = () => `${roomId}|${userId}|${hasEmoteScope}`;
+  const within = (el, root) => { for (let n = el; n; n = n.parentNode || n.parent) if (n === root) return true; return false; };
+
+  function renderPicker() {
+    picker.hidden = !pickerOpen;
+    emoteBtn.setAttribute("aria-expanded", String(pickerOpen));
+    if (!pickerOpen) return;
+    // the note above the list: what's happening, and the one thing you can do about it
+    let note = "", allow = false, retry = false;
+    if (emoteState.status === "loading") note = "Loading emotes…";
+    else if (emoteState.status === "error") { note = `Couldn't load emotes (${emoteState.errors[0] || "no answer"}). Your Twitch login may have expired.`; retry = true; }
+    else if (hasEmoteScope && !emoteState.mineOk) { note = "Couldn't load your own emotes, so this shows this channel's and the global ones."; retry = true; }
+    else if (!hasEmoteScope) { note = "This channel's and the global emotes. Allow “your emotes” to see the ones you can use, from every channel."; allow = true; }
+    else if (!roomId) note = "Waiting for the channel to connect…";
+    emoteNote.hidden = !note;
+    emoteNoteText.textContent = note;
+    emoteAllow.hidden = !allow;
+    emoteRetry.hidden = !retry;
+    emoteList.textContent = "";
+    if (emoteState.status !== "ready") return;
+    const q = emoteSearch.value;
+    const sections = filterEmotes(emoteState.sections, q);
+    if (!sections.length) { const d = document.createElement("div"); d.className = "pempty"; d.textContent = q.trim() ? `No emotes match “${q.trim()}”.` : "No emotes."; emoteList.appendChild(d); return; }
+    for (const s of sections) {
+      const title = document.createElement("div");
+      title.className = "ptitle";
+      title.textContent = `${s.title} (${s.emotes.length})`;
+      const grid = document.createElement("div");
+      grid.className = "pgrid";
+      for (const e of s.emotes.slice(0, EMOTE_RENDER_CAP)) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "pe";
+        b.title = e.name;
+        b.setAttribute("aria-label", e.name);
+        const img = document.createElement("img");
+        img.alt = e.name;
+        img.src = emoteUrl(e.id);
+        img.loading = "lazy";
+        b.appendChild(img);
+        b.addEventListener("click", () => {
+          const at = input.selectionStart == null ? input.value.length : input.selectionStart;
+          const to = input.selectionEnd == null ? at : input.selectionEnd;
+          const r = insertEmote(input.value, at, to, e.name, input.maxLength > 0 ? input.maxLength : MAX_LENGTH);
+          if (!r.ok) return;
+          input.value = r.value;
+          if (input.setSelectionRange) input.setSelectionRange(r.cursor, r.cursor);
+          input.focus(); // the picker stays open: add several, then send
+        });
+        grid.appendChild(b);
+      }
+      emoteList.append(title, grid);
+      if (s.emotes.length > EMOTE_RENDER_CAP) { const m = document.createElement("div"); m.className = "pmore"; m.textContent = `${s.emotes.length - EMOTE_RENDER_CAP} more: type in the search box to find them.`; emoteList.appendChild(m); }
+    }
+  }
+  async function loadEmotes() {
+    if (!token || !clientId || !roomId) return renderPicker(); // roomstate / login / settings call this again when they arrive
+    const key = emoteKey();
+    if (emoteState.key === key && (emoteState.status === "ready" || emoteState.status === "loading")) return renderPicker();
+    emoteState = { ...emoteState, key, status: "loading", errors: [] };
+    renderPicker();
+    const sets = await fetchEmoteSets((u, o) => fetch(u, o), clientId, token, { roomId, userId, hasScope: hasEmoteScope });
+    if (emoteState.key !== key) return; // the login or channel changed while this was loading
+    const sections = groupEmotes({ global: sets.global, channel: sets.channel, mine: sets.mine, roomId });
+    const byName = new Map();
+    for (const s of sections) for (const e of s.emotes) byName.set(e.name, e.id);
+    emoteState = { key, status: sections.length ? "ready" : "error", sections, byName, errors: sets.errors, mineOk: sets.mine !== null };
+    renderPicker();
+  }
+  emoteBtn.addEventListener("click", () => {
+    pickerOpen = !pickerOpen;
+    renderPicker();
+    if (pickerOpen) { loadEmotes(); emoteSearch.focus(); } else input.focus();
+  });
+  emoteSearch.addEventListener("input", renderPicker);
+  emoteSearch.addEventListener("keydown", (e) => { if (e.key === "Escape") { pickerOpen = false; renderPicker(); input.focus(); } });
+  emoteAllow.addEventListener("click", async () => {
+    emoteAllow.disabled = true;
+    try {
+      const r = await chrome.runtime.sendMessage({ type: "TWITCH_LOGIN", chat: true, emotes: true });
+      if (r && r.error) setStatus(r.error, true);
+    } catch (e) { setStatus("Couldn't open the Twitch login.", true); }
+    emoteAllow.disabled = false;
+  });
+  emoteRetry.addEventListener("click", () => { emoteState = { ...emoteState, key: null, status: "idle" }; loadEmotes(); });
+  document.addEventListener("mousedown", (e) => { if (pickerOpen && !within(e.target, picker) && !within(e.target, emoteBtn)) { pickerOpen = false; renderPicker(); } });
+
   let rejected = false; // Twitch refused the login: keep saying so (the reconnect that follows must not overwrite the reason)
 
   const atBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < 40;
@@ -331,7 +499,7 @@ function main() {
       if (d.user) { for (const r of rows()) if (r.dataset && r.dataset.login === d.user) r.className += " deleted"; notice(`${d.user} was timed out or banned.`); }
       else { for (const r of rows()) r.remove(); notice("Chat was cleared by a moderator."); }
     } else if (type === "roomstate") {
-      if (d.tags["room-id"]) { roomId = d.tags["room-id"]; loadBadges(); }
+      if (d.tags["room-id"]) { roomId = d.tags["room-id"]; loadBadges(); loadEmotes(); }
     } else if (type === "authfailed") {
       rejected = true;
       setStatus("Twitch rejected your login. Allow Twitch chat again in Settings → Connections.", true);
@@ -341,6 +509,7 @@ function main() {
 
   function lock(reason) { // read-only: no typing, show how to enable chat
     input.disabled = true; send.disabled = true; input.placeholder = "Read-only";
+    emoteBtn.hidden = true; pickerOpen = false; renderPicker(); // no emote picker when you can't chat
     loginBar.hidden = false; loginText.textContent = loginPrompt(reason);
   }
   function applyAuth(u) {
@@ -351,7 +520,9 @@ function main() {
     if (changed && next) rejected = false; // a fresh login gets a fresh start
     token = u && u.token && u.exp > Date.now() + 60_000 ? u.token : null; // any valid login can fetch badges
     loadBadges();
-    if (next) { input.disabled = false; send.disabled = false; input.placeholder = "Send a message"; loginBar.hidden = true; }
+    userId = u && u.userId ? String(u.userId) : null;
+    hasEmoteScope = Boolean(u && u.scopes && u.scopes.includes("user:read:emotes"));
+    if (next) { input.disabled = false; send.disabled = false; input.placeholder = "Send a message"; loginBar.hidden = true; emoteBtn.hidden = false; loadEmotes(); } // (also when "your emotes" was just allowed: it's a new list)
     else lock(st.reason);
     if (!client) { client = new IrcClient({ channel, creds, onEvent }); client.connect(); }
     else if (changed) client.reconfigure(creds);
@@ -372,7 +543,9 @@ function main() {
     e.preventDefault();
     const r = client ? client.send(input.value) : { ok: false, reason: "offline" };
     if (r.ok) {
-      renderMessage({ tags: { ...client.userstate, id: "" }, login: creds.login, text: r.text, mine: true });
+      // Twitch doesn't echo your message back, so mark the emotes in it ourselves (from the emotes we know about)
+      const emotes = emoteState.byName.size ? emotesTagFromNames(parseAction(r.text).text, emoteState.byName) : "";
+      renderMessage({ tags: { ...client.userstate, id: "", emotes }, login: creds.login, text: r.text, mine: true });
       input.value = "";
     } else if (r.reason === "slow") notice("You're sending messages too quickly.");
     else if (r.reason === "command") notice("Chat commands aren't supported here. Only /me.");

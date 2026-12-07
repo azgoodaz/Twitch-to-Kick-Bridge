@@ -179,10 +179,16 @@ async function renderConnections() {
   $("chatPermState").textContent = !t ? "Connect Twitch first"
     : hasChat ? `Allowed: read and send chat messages as ${t.login}`
     : "Not allowed yet. Needed to read and send messages in Twitch chat on Kick pages";
+  const hasEmotes = Boolean(t?.scopes?.includes("user:read:emotes"));
+  $("emotePermState").textContent = !t ? "Connect Twitch first"
+    : hasEmotes ? "Allowed: the emote picker shows the emotes you can use, from every channel"
+    : "Not allowed yet. The emote picker still shows this channel's and the global emotes";
+  $("emotePermBtn").textContent = hasEmotes ? "Re-allow" : "Allow your emotes";
   $("chatPermBtn").textContent = hasChat ? "Re-allow" : "Allow Twitch chat";
   $("chatPermNote").textContent = !t ? "Twitch chat permission: connect Twitch first (Connections tab)."
     : hasChat ? "Twitch chat permission: allowed." : "Twitch chat permission: not allowed yet, so chat will be read-only.";
   $("chatPermAllow").hidden = !t || hasChat;
+  $("emotePermBtn").disabled = !t;
 
   $("kickState").textContent = k ? `Connected as ${k.name || "your Kick account"}` : "Not connected";
   $("kickConnect").textContent = k ? "Reconnect" : "Connect";
@@ -208,6 +214,7 @@ async function runConnection(type, doing, extra = {}) {
 }
 
 $("twitchConnect").addEventListener("click", () => runConnection("TWITCH_LOGIN", "Opening Twitch login…"));
+$("emotePermBtn").addEventListener("click", () => runConnection("TWITCH_LOGIN", "Opening Twitch login…", { chat: true, emotes: true }));
 for (const id of ["chatPermBtn", "chatPermAllow"]) {
   $(id).addEventListener("click", () => runConnection("TWITCH_LOGIN", "Opening Twitch login…", { chat: true }));
 }
@@ -376,6 +383,13 @@ function buildDiagnostics(all, total, now, quota, extra = {}) { // extra: { favN
     : kp.fix === "off" ? { text: `${kp.host} sends Cross-Origin-Embedder-Policy: ${kp.coep}, which blocks Twitch's chat frame. Turn on Show Twitch Chat and the extension adjusts it`, status: "warn" }
     : { text: `${kp.host} sends Cross-Origin-Embedder-Policy: ${kp.coep}, which blocks Twitch's chat frame, and the extension couldn't adjust it. Use Pop out or Basic chat`, status: "warn" };
   add("Kick's page policy", kickText.text, kickText.status);
+  // What actually happened to the chat frame, in order: the page made it, Chrome started a request, an answer or an error came back.
+  const st = all.twitchEmbedStart, fr = all.twitchChatFrame, ws = all.watcherSeen;
+  const watcherNote = ws ? `the watcher last saw a Kick page ${ago(now - ws.kickAt)}` : "the watcher hasn't seen a Kick page yet (reload the Kick tab)";
+  add("Chat frame in the page", fr ? `created ${ago(now - fr.created)} for ${fr.channel} (${fr.style === "official" ? "Twitch's own chat" : "basic chat"}); ${fr.loaded ? `its load event fired after ${fr.loaded - fr.created} ms (a blocked frame fires one too)` : "no load event yet"}` : "none made yet");
+  add("Twitch chat request", !st ? `none seen. Either Chrome blocked the frame before sending anything (a page policy, or another extension), or the watcher isn't receiving events: ${watcherNote}`
+    : `started ${ago(now - st.at)} (${st.type || "?"}, frame ${st.frameId}, from ${st.initiator || "unknown"})${all.twitchEmbedProbe && all.twitchEmbedProbe.at >= st.at ? ", and it was answered: see the next rows" : ". NOTHING came back: no answer and no error, so the request was cut off after it started or is stalled"}`,
+    st && !(all.twitchEmbedProbe && all.twitchEmbedProbe.at >= st.at) ? "warn" : "");
   const pr = all.twitchEmbedProbe;
   const sn = pr && pr.seen;
   add("Twitch's answer (raw)", sn ? `HTTP ${sn.status} · frame-ancestors: ${sn.frameAncestors || "none"} · X-Frame-Options: ${sn.xfo || "none"} · COEP: ${sn.coep || "none"} · CORP: ${sn.corp || "none"} · COOP: ${sn.coop || "none"} · ${sn.type || "?"}${sn.location ? ` · redirects to ${sn.location}` : ""}` : "(none yet)");
@@ -391,6 +405,7 @@ function buildDiagnostics(all, total, now, quota, extra = {}) { // extra: { favN
     "blocked-by-extension": pr && `A browser extension (such as an ad or privacy blocker) blocked Twitch's chat frame (${pr.error})${seen}`,
     "blocked-by-response": pr && `The browser blocked Twitch's chat frame because of a security header (${pr.error})${seen}`,
     "blocked-by-coep": pr && `Chrome blocked the chat frame: Kick's page sends Cross-Origin-Embedder-Policy (${pr.kickCoep}), which needs the extension's adjustment to Twitch's frame, and that isn't active${seen}`,
+    "watcher-error": pr && `The extension's network watcher hit an error: ${pr.error}${seen}`,
     offline: pr && `Couldn't reach Twitch (${pr.error})${seen}`,
     failed: pr && `Twitch's chat frame failed to load (${pr.error})${seen}`,
   };
@@ -671,10 +686,120 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 renderOverrides();
 
+// ---------- Kick usernames you set ----------
+// ==== aliases-pure-start (no chrome.* calls in here, so it can be tested)
+// One row per streamer you've set a Kick name for. kc = their saved lookups (login -> value), to say whether that name was found.
+function buildAliasRows(aliases, follows, kc) {
+  return Object.entries(aliases || {}).filter(([, a]) => a && a.slug).map(([login, a]) => {
+    const f = (follows || []).find((x) => x.login === login);
+    const v = kc && kc[login];
+    let status;
+    if (!v || v.aliasChecked !== a.slug) status = { kind: "", text: "Not checked yet. It's checked on the next refresh" };
+    else if (v.failed) status = { kind: "warn", text: "Couldn't check just now" };
+    else if (!v.kickSlug) status = { kind: "warn", text: `There's no Kick channel called ${a.slug}. Check the spelling` };
+    else status = { kind: v.isLive ? "live" : "", text: v.isLive ? "On Kick · live now" : "On Kick · offline" };
+    return { login, name: (f && f.name) || login, slug: a.slug, status };
+  }).sort((x, y) => x.name.localeCompare(y.name, undefined, { sensitivity: "base" }));
+}
+// What to tell you after Save.
+function aliasMessage(res) {
+  if (!res || res.ok === false) return (res && res.error) || "Couldn't save that.";
+  if (res.found === true) return `Saved: kick.com/${res.slug}${res.live ? " (live now)" : ""}.`;
+  if (res.found === false) return `Saved, but there's no Kick channel called ${res.slug}. Check the spelling.`;
+  return "Saved. It's checked on the next refresh.";
+}
+// ==== aliases-pure-end
+
+function aliasNote(text) {
+  const p = $("aliasMsg");
+  p.firstElementChild.textContent = text;
+  clearTimeout(aliasNote.t);
+  aliasNote.t = setTimeout(() => (p.firstElementChild.textContent = ""), 9000);
+}
+
+async function renderAliases() {
+  const s = await chrome.storage.local.get(["kickAliases", "followsCache"]);
+  const logins = Object.keys(s.kickAliases || {});
+  const kcRaw = logins.length ? await chrome.storage.local.get(logins.map((l) => `kc:${l}`)) : {};
+  const kc = Object.fromEntries(logins.map((l) => [l, kcRaw[`kc:${l}`] && kcRaw[`kc:${l}`].value]));
+  const rows = buildAliasRows(s.kickAliases, s.followsCache && s.followsCache.list, kc);
+  const box = $("aliasList");
+  box.textContent = "";
+  if (!rows.length) {
+    const none = document.createElement("small");
+    none.textContent = "None yet. Use “Not them” in the popup and enter their Kick username, or add one above.";
+    box.append(none);
+    return;
+  }
+  for (const r of rows) {
+    const row = document.createElement("div");
+    row.className = "arow";
+    row.dataset.login = r.login;
+    const who = document.createElement("div");
+    who.className = "who";
+    const name = document.createElement("strong");
+    name.textContent = r.name;
+    who.append(name);
+    if (r.name.toLowerCase() !== r.login) { const l = document.createElement("small"); l.textContent = ` (${r.login})`; who.append(l); }
+    const input = document.createElement("input");
+    input.type = "text";
+    input.value = r.slug;
+    input.spellcheck = false;
+    input.setAttribute("aria-label", `Kick username for ${r.name}`);
+    const save = document.createElement("button");
+    save.type = "button";
+    save.textContent = "Save";
+    save.disabled = true;
+    input.addEventListener("input", () => (save.disabled = input.value.trim() === r.slug));
+    const doSave = async () => {
+      save.disabled = true;
+      aliasNote(aliasMessage(await chrome.runtime.sendMessage({ type: "SET_ALIAS", login: r.login, slug: input.value })));
+      renderAliases();
+    };
+    save.addEventListener("click", doSave);
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !save.disabled) doSave(); });
+    const open = document.createElement("a");
+    open.href = `https://kick.com/${encodeURIComponent(r.slug)}`;
+    open.target = "_blank";
+    open.rel = "noopener";
+    open.textContent = "Open on Kick ↗";
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "secondary";
+    remove.textContent = "Remove";
+    remove.addEventListener("click", async () => {
+      if (!confirm(`Remove the Kick name for ${r.name}? Their Kick channel goes back to being guessed from their Twitch name.`)) return;
+      await chrome.runtime.sendMessage({ type: "REMOVE_ALIAS", login: r.login });
+      aliasNote(`Removed. ${r.name} is matched automatically again.`);
+      renderAliases();
+    });
+    const st = document.createElement("div");
+    st.className = `st ${r.status.kind}`.trim();
+    st.textContent = r.status.text;
+    row.append(who, input, save, open, remove, st);
+    box.append(row);
+  }
+}
+$("aliasAdd").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const res = await chrome.runtime.sendMessage({ type: "SET_ALIAS", login: $("aliasAddLogin").value, slug: $("aliasAddSlug").value });
+  aliasNote(aliasMessage(res));
+  if (res && res.ok) { $("aliasAddLogin").value = ""; $("aliasAddSlug").value = ""; }
+  renderAliases();
+});
+let aliasTimer = null;
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+  if (!Object.keys(changes).some((k) => k === "kickAliases" || k === "followsCache" || k.startsWith("kc:"))) return;
+  if ($("panel-aliases").hidden) return; // drawn when you open the tab
+  clearTimeout(aliasTimer);
+  aliasTimer = setTimeout(renderAliases, 400);
+});
+
 // ---------- Backup ----------
 // ==== backup-pure-start (no chrome.* calls in here, so it can be tested)
 const BACKUP_SETTING_KEYS = ["minimal", "showBadge", "notifyFavorites", "liveOnly", "showTwitchChat", "twitchChatStyle", "rateBatch", "rateMinutes", "themeFollowSystem", "theme", "favoritesMinutes", "autoRefreshMinutes"];
-const BACKUP_KEYS = ["kickOverrides", "favorites", ...BACKUP_SETTING_KEYS];
+const BACKUP_KEYS = ["kickOverrides", "kickAliases", "favorites", ...BACKUP_SETTING_KEYS];
 
 // What goes into the file: corrections, favorites, and display/speed/notification settings.
 // Deliberately NOT included: API keys and secrets, Twitch/Kick logins, cached lookups.
@@ -686,6 +811,7 @@ function buildBackup(s, now) {
     version: 2,
     exportedAt: new Date(now).toISOString(),
     overrides: s.kickOverrides || {},
+    aliases: Object.fromEntries(Object.entries(s.kickAliases || {}).filter(([, a]) => a && a.slug).map(([login, a]) => [login, a.slug])), // twitch name -> Kick name
     favorites: s.favorites || [],
     settings,
   };
@@ -696,12 +822,13 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 function backupCounts(file) {
   return {
     corrections: Object.keys(file.overrides || {}).length,
+    usernames: Object.keys(file.aliases || {}).length,
     favorites: (file.favorites || []).length,
     settings: Object.keys(file.settings || {}).length,
   };
 }
 function backupSummary(c) {
-  return `${plural(c.corrections, "match correction")}, ${plural(c.favorites, "favorite")} and ${plural(c.settings, "setting")}`;
+  return `${plural(c.corrections, "match correction")}, ${plural(c.usernames, "Kick username")}, ${plural(c.favorites, "favorite")} and ${plural(c.settings, "setting")}`;
 }
 
 // What an import (or its dry-run preview) will do / did, as sentences.
@@ -709,12 +836,13 @@ function importLines(r) {
   const lines = [];
   const c = r.added + r.updated + r.unchanged;
   if (c || r.skipped) lines.push(`${plural(c, "match correction")}, merged with yours (${r.added} new, ${r.updated} changed, ${r.unchanged} already there)`);
+  if (r.aliasesRestored !== null) lines.push(`${plural(r.aliasesRestored, "Kick username")} set by you, merged with yours (${r.aliasesAdded} new, ${r.aliasesUpdated} changed, ${r.aliasesUnchanged} already there)`);
   if (r.favoritesRestored !== null) lines.push(`Favorites: your current ones are replaced by the ${r.favoritesRestored} in the file`);
   if (r.settingsRestored !== null) lines.push(`${plural(r.settingsRestored, "setting")} applied`);
   return lines;
 }
 function importSkipped(r) {
-  const n = r.skipped + r.favoritesSkipped + r.settingsSkipped;
+  const n = r.skipped + r.aliasesSkipped + r.favoritesSkipped + r.settingsSkipped;
   return [...(n ? [`${plural(n, "item")} skipped (invalid or over the limit)`] : []), ...r.warnings];
 }
 function confirmText(r) {
@@ -726,6 +854,7 @@ function doneText(r) {
   const parts = [];
   const c = r.added + r.updated + r.unchanged;
   if (c) parts.push(`${plural(c, "match correction")} (${r.added} new, ${r.updated} changed, ${r.unchanged} already there)`);
+  if (r.aliasesRestored !== null) parts.push(`${plural(r.aliasesRestored, "Kick username")} (${r.aliasesAdded} new, ${r.aliasesUpdated} changed, ${r.aliasesUnchanged} already there)`);
   if (r.favoritesRestored !== null) parts.push(plural(r.favoritesRestored, "favorite"));
   if (r.settingsRestored !== null) parts.push(plural(r.settingsRestored, "setting"));
   const note = importSkipped(r);
@@ -751,7 +880,7 @@ $("exportBackup").addEventListener("click", async () => {
   const now = Date.now();
   const file = buildBackup(await chrome.storage.local.get(BACKUP_KEYS), now);
   const c = backupCounts(file);
-  if (!c.corrections && !c.favorites && !c.settings) return backupMessage("Nothing to back up yet.");
+  if (!c.corrections && !c.usernames && !c.favorites && !c.settings) return backupMessage("Nothing to back up yet.");
   const blob = new Blob([JSON.stringify(file, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
@@ -814,6 +943,7 @@ function selectTab(name, { focus = false, updateHash = true } = {}) {
   if (updateHash) history.replaceState(null, "", `#${tab.dataset.tab}`); // refresh keeps your place; the URL can be bookmarked
   if (tab.dataset.tab === "diagnostics") renderDiagnostics();
   if (tab.dataset.tab === "matches") renderMatchSummary();
+  if (tab.dataset.tab === "aliases") renderAliases();
   if (tab.dataset.tab === "general") renderNextRefresh();
 }
 

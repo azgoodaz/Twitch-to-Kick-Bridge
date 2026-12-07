@@ -248,7 +248,12 @@ if (window.top === window) { // not inside Kick's own frames
     view.frameLogin = state.login;
     view.frameStyle = state.style;
     view.frame = make("iframe", { title: `Twitch chat: ${state.name}` }, { allow: "clipboard-write" });
-    view.frame.addEventListener("load", () => clearTimeout(loadTimer));
+    const created = Date.now();
+    chrome.storage.local.set({ twitchChatFrame: { created, channel: state.login, style: state.style } }); // what the page saw: for Settings > Diagnostics
+    view.frame.addEventListener("load", () => {
+      clearTimeout(loadTimer);
+      chrome.storage.local.set({ twitchChatFrame: { created, loaded: Date.now(), channel: state.login, style: state.style } });
+    });
     if (state.style === "official") { // behind the frame: only visible if the frame draws nothing
       view.hint = make("div", { className: "hint", textContent: BLANK_HINT });
       view.body.append(view.hint);
@@ -503,6 +508,7 @@ if (window.top === window) { // not inside Kick's own frames
   });
 
   chrome.runtime.onMessage.addListener((m) => {
+    if (m && m.type === "COEP_FIX_READY") { if (view && view.frame && state.style === "official") refreshFrame(); return; } // the header fix was only just put in place: load the frame again
     if (!m || m.type !== "TWITCH_EMBED_RESULT" || state.style !== "official" || !view || !view.frame || m.channel !== state.login) return;
     const why = embedProblemText(m.verdict, m.status);
     if (why) showBlocked(why); // ok -> nothing to say

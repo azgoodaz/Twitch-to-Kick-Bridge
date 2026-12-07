@@ -22,6 +22,16 @@
     .btns { display: flex; gap: 8px; }
     .btns button { margin-top: 0; }
     button.secondary { background: var(--btn2); border: 1px solid var(--input-border); }
+    .arow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; margin-top: 8px; }
+    .arow .who { min-width: 130px; flex: 1 1 130px; }
+    .arow input { flex: 2 1 150px; min-width: 120px; margin: 0; }
+    .arow a { color: var(--link); font-size: 13px; white-space: nowrap; }
+    .arow .st { flex: 1 1 100%; font-size: 12px; color: var(--muted); }
+    .arow .st.live { color: var(--live-ink, #0a7d36); font-weight: 600; }
+    .arow .st.warn { color: var(--suspect-ink, #b45309); font-weight: 600; }
+    .aliasForm { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .aliasForm input { flex: 1 1 150px; min-width: 120px; margin: 0; }
+    .aliasForm label { margin: 0; font-weight: 600; }
     [hidden] { display: none !important; }
     table.diag { width: 100%; border-collapse: collapse; margin-top: 6px; }
     table.diag th { text-align: left; font-weight: 600; width: 32%; vertical-align: top; padding: 5px 10px 5px 0; }
@@ -55,14 +65,15 @@
   <small>Credentials are stored locally in this browser profile (dev/testing use).</small>
 
   <div class="tabs" role="tablist" aria-label="Settings sections">
-    <button class="tab" role="tab" id="tab-about" data-tab="about" aria-controls="panel-about" aria-selected="false" tabindex="-1">About / Info</button>
     <button class="tab" role="tab" id="tab-general" data-tab="general" aria-controls="panel-general" aria-selected="true" tabindex="0">General</button>
     <button class="tab" role="tab" id="tab-connections" data-tab="connections" aria-controls="panel-connections" aria-selected="false" tabindex="-1">Connections</button>
     <button class="tab" role="tab" id="tab-keys" data-tab="keys" aria-controls="panel-keys" aria-selected="false" tabindex="-1">API keys</button>
     <button class="tab" role="tab" id="tab-favorites" data-tab="favorites" aria-controls="panel-favorites" aria-selected="false" tabindex="-1">Favorites</button>
     <button class="tab" role="tab" id="tab-matches" data-tab="matches" aria-controls="panel-matches" aria-selected="false" tabindex="-1">Matches</button>
+    <button class="tab" role="tab" id="tab-aliases" data-tab="aliases" aria-controls="panel-aliases" aria-selected="false" tabindex="-1">Usernames</button>
     <button class="tab" role="tab" id="tab-backup" data-tab="backup" aria-controls="panel-backup" aria-selected="false" tabindex="-1">Backup</button>
     <button class="tab" role="tab" id="tab-diagnostics" data-tab="diagnostics" aria-controls="panel-diagnostics" aria-selected="false" tabindex="-1">Diagnostics</button>
+    <button class="tab" role="tab" id="tab-about" data-tab="about" aria-controls="panel-about" aria-selected="false" tabindex="-1">About / Info</button>
   </div>
 
   <section role="tabpanel" id="panel-general" aria-labelledby="tab-general">
@@ -158,6 +169,10 @@
     <div class="btns"><button id="chatPermBtn" class="secondary">Allow Twitch chat</button></div>
   </div>
   <div class="conn">
+    <div><strong>Your emotes (emote picker)</strong><br><small id="emotePermState">…</small></div>
+    <div class="btns"><button id="emotePermBtn" class="secondary">Allow your emotes</button></div>
+  </div>
+  <div class="conn">
     <div><strong>Kick</strong><br><small id="kickState">…</small></div>
     <div class="btns">
       <button id="kickConnect">Connect</button>
@@ -188,7 +203,7 @@
 
   <h2>Test a lookup</h2>
   <div class="row">
-    <input id="testLogin" placeholder="Twitch username, e.g. summit1g">
+    <input id="testLogin" placeholder="Twitch username, e.g. xqc">
     <button id="test">Test</button>
   </div>
   <pre id="out">—</pre>
@@ -216,7 +231,7 @@
   <h2>Match overview</h2>
   <table class="diag" id="matchSummary"></table>
   <p><small>Possible impersonators appear in the popup with a ⚠ warning, below your other matches. Use “Not them” or
-    “It's them” on a row to correct one we got wrong.</small></p>
+    “It's them” on a row to correct one we got wrong. If the streamer is on Kick under a different name, set it in the <b>Usernames</b> tab.</small></p>
 
   <h2>Match corrections</h2>
   <small>Kick channels are matched by username, so a few will be a different person. Matches you've marked
@@ -224,6 +239,28 @@
     the automatic result, and “Clear cache” doesn't remove them.</small>
   <p><small>To back these up (together with your favorites and settings), use the <b>Backup</b> tab.</small></p>
   <div id="ovList"></div>
+  </section>
+
+  <section role="tabpanel" id="panel-aliases" aria-labelledby="tab-aliases" hidden>
+  <h2>Kick usernames you set</h2>
+  <small>The automatic match guesses a streamer's Kick channel from their Twitch name, so it misses people whose names differ: for example
+    <b>loochytv</b> on Twitch is <b>loochy</b> on Kick. Set the right Kick name here, or with “Not them” in the popup. If a streamer later changes
+    their Kick name, update it here. A name you set counts as “it's them”, and “Clear cache” doesn't remove it.</small>
+
+  <h2>Add or change one</h2>
+  <form id="aliasAdd" class="aliasForm" autocomplete="off">
+    <label for="aliasAddLogin">Twitch username</label>
+    <input id="aliasAddLogin" type="text" placeholder="loochytv" spellcheck="false" autocapitalize="off">
+    <label for="aliasAddSlug">Kick username</label>
+    <input id="aliasAddSlug" type="text" placeholder="loochy" spellcheck="false" autocapitalize="off">
+    <button id="aliasAddBtn" type="submit">Save</button>
+  </form>
+  <small>You can paste an address too, like kick.com/loochy. Saving a Twitch username that's already below changes its Kick name.</small>
+  <p id="aliasMsg" role="status"><small></small></p>
+
+  <h2>Your usernames</h2>
+  <div id="aliasList"></div>
+  <p><small>These are included in a backup (<b>Backup</b> tab). To undo one in the popup, use “Not them”; to take it away here, use Remove.</small></p>
   </section>
 
   <section role="tabpanel" id="panel-backup" aria-labelledby="tab-backup" hidden>
@@ -371,6 +408,10 @@
         <b>Full</b> is Twitch's own chat: Twitch's real chat page, with all of that. It signs in with your twitch.tv login in this browser,
         not this extension's (nothing can hand it the extension's login), and Chrome has to allow Twitch's cookies inside Kick pages.
         Choose in Settings → Display, or with the button at the top of the chat.</li>
+      <li><b>Emote picker (Basic chat):</b> the ☺ button next to the message box opens a searchable panel of emotes; click one to put it in your message at the
+        cursor. By default it shows this channel's and the global emotes (some channel emotes need a subscription). If you allow <b>your emotes</b> (an extra
+        permission, Settings → Connections), it shows exactly the emotes you can use, including other channels' and follower emotes. The lists come from Twitch,
+        and the images from Twitch's emote servers; nothing is saved. Full chat has Twitch's own emote picker.</li>
       <li><b>Which channels:</b> only Kick channels matched to a streamer you follow on Twitch (the same matches as the popup). A
         possible impersonator, or a match you marked “not them”, gets no tab. A channel matched by name only shows a small
         “Same username, not verified” note.</li>
@@ -389,6 +430,19 @@
       <li><b>Pop out</b> opens the chat in its own window (in Twitch's own style, Twitch's pop-out chat, where login always works). It's also offered if Kick's page doesn't allow the frame.</li>
       <li><b>What it shows:</b> messages with names, colours, emotes and badges, and your own messages as you send them (including
         /me). Other chat commands, and third-party emotes, aren't supported. Twitch's own rules still apply, such as slow mode.</li>
+    </ul>
+  </details>
+
+  <details>
+    <summary>Kick usernames you set</summary>
+    <p>Kick channels are first matched by username, which is wrong when a streamer uses different names (loochytv on Twitch, loochy on Kick). In the
+      popup, <b>Not them</b> asks for their real Kick username, and a streamer shown as not on Kick has a <b>Kick name</b> action. Settings → Usernames lists
+      every name you've set, so you can change or remove one if the streamer renames their channel, or add one for someone who isn't flagged.</p>
+    <ul>
+      <li>A name you set is used for every check instead of the guess, and counts as “it's them” for that channel (so there's no warning on it).</li>
+      <li>You can type a name or paste an address (kick.com/loochy). Underscores become hyphens, as on Kick.</li>
+      <li><b>Not them</b> or <b>Undo</b> on a streamer takes their set name away too; <b>Remove</b> in Usernames does the same and goes back to the automatic guess.</li>
+      <li>The names are saved on this computer, included in a Backup, and kept by Clear cache.</li>
     </ul>
   </details>
 
@@ -416,7 +470,7 @@
       have one). Either way only after you open the Twitch tab. For Full chat it also records, on this computer, how Twitch answered the
       last chat frame (the status and whether it allowed kick.com), to explain a blank chat. The extension saves which tab you last used, and where you left the floating panel (position, size, open or closed),
       on this computer.</p>
-    <p>The Twitch login only asks to read who you follow, plus, only if you allow it, to read and send chat messages. The Kick login only
+    <p>The Twitch login only asks to read who you follow, plus, only if you allow it, to read and send chat messages and to read which emotes you can use. The Kick login only
       asks to read your profile and isn't used for
       anything yet. Removing the extension deletes all of this, so export a backup first.</p>
   </details>
