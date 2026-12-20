@@ -388,8 +388,24 @@ function buildDiagnostics(all, total, now, quota, extra = {}) { // extra: { favN
   const watcherNote = ws ? `the watcher last saw a Kick page ${ago(now - ws.kickAt)}` : "the watcher hasn't seen a Kick page yet (reload the Kick tab)";
   add("Chat frame in the page", fr ? `created ${ago(now - fr.created)} for ${fr.channel} (${fr.style === "official" ? "Twitch's own chat" : "basic chat"}); ${fr.loaded ? `its load event fired after ${fr.loaded - fr.created} ms (a blocked frame fires one too)` : "no load event yet"}` : "none made yet");
   add("Twitch chat request", !st ? `none seen. Either Chrome blocked the frame before sending anything (a page policy, or another extension), or the watcher isn't receiving events: ${watcherNote}`
-    : `started ${ago(now - st.at)} (${st.type || "?"}, frame ${st.frameId}, from ${st.initiator || "unknown"})${all.twitchEmbedProbe && all.twitchEmbedProbe.at >= st.at ? ", and it was answered: see the next rows" : ". NOTHING came back: no answer and no error, so the request was cut off after it started or is stalled"}`,
-    st && !(all.twitchEmbedProbe && all.twitchEmbedProbe.at >= st.at) ? "warn" : "");
+    : `started ${ago(now - st.at)} (${st.type || "?"}, frame ${st.frameId}, from ${st.initiator || "unknown"})${all.twitchEmbedProbe && all.twitchEmbedProbe.at >= st.at ? ", and it was answered: see the next rows" : all.twitchEmbedTrail && all.twitchEmbedTrail.hops && all.twitchEmbedTrail.hops.length > 1 ? ", and then more happened (redirects, an answer or an error): see the trail row" : ". NOTHING came back: no answer, redirect or error, so the request was cut off after it started or is stalled"}`,
+    st && !(all.twitchEmbedProbe && all.twitchEmbedProbe.at >= st.at) && !(all.twitchEmbedTrail && all.twitchEmbedTrail.hops && all.twitchEmbedTrail.hops.length > 1) ? "warn" : "");
+  // The chat frame's journey, step by step (it may be redirected before it's answered or refused).
+  const hopText = (h) => {
+    const bits = (x) => [x.frameAncestors && `frame-ancestors: ${x.frameAncestors}`, x.xfo && `X-Frame-Options: ${x.xfo}`, x.coep && `COEP: ${x.coep}`, x.corp && `CORP: ${x.corp}`, x.location && `Location: ${x.location}`].filter(Boolean).join("; ");
+    switch (h.ev) {
+      case "request": return `asked for ${h.url}`;
+      case "redirect": return `redirected (HTTP ${h.status}) to ${h.to}${h.cache ? " [from cache]" : ""}`;
+      case "response": return `${h.url ? h.url.split("?")[0] + " " : ""}answered HTTP ${h.status}${bits(h) ? ` (${bits(h)})` : ""}`;
+      case "error": return `failed: ${h.error}`;
+      case "done": return `finished (HTTP ${h.status}${h.cache ? ", from cache" : ""})`;
+      default: return String(h.ev);
+    }
+  };
+  const tr = all.twitchEmbedTrail && Array.isArray(all.twitchEmbedTrail.hops) && all.twitchEmbedTrail.hops.length ? all.twitchEmbedTrail : null;
+  const lastHop = tr && tr.hops[tr.hops.length - 1];
+  add("Twitch chat request trail", tr ? `${tr.hops.map(hopText).join("  →  ")}${lastHop && (lastHop.ev === "request" || lastHop.ev === "redirect") ? "  →  (nothing more came back)" : ""}` : "none yet",
+    tr && lastHop && (lastHop.ev === "error" || lastHop.ev === "request" || lastHop.ev === "redirect") ? "warn" : "");
   const pr = all.twitchEmbedProbe;
   const sn = pr && pr.seen;
   add("Twitch's answer (raw)", sn ? `HTTP ${sn.status} · frame-ancestors: ${sn.frameAncestors || "none"} · X-Frame-Options: ${sn.xfo || "none"} · COEP: ${sn.coep || "none"} · CORP: ${sn.corp || "none"} · COOP: ${sn.coop || "none"} · ${sn.type || "?"}${sn.location ? ` · redirects to ${sn.location}` : ""}` : "(none yet)");

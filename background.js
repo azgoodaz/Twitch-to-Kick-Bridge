@@ -896,7 +896,7 @@ async function noteRateLimit(err) {
 // Everything here can be re-fetched. Logins, credentials and settings are kept.
 const CACHE_KEYS = [
   "followsCache", "followCount", "scanState", "scanItems", "scanIndex", "scanLive", "scanTotal",
-  "kickToken", "twitchToken", "errorLog", "rateLimit", "favState", "favCheck", "autoCheck", "kickIndex", "kickChatDetect", "twitchEmbedProbe", "kickPolicy", "twitchEmbedStart", "twitchChatFrame", "watcherSeen",
+  "kickToken", "twitchToken", "errorLog", "rateLimit", "favState", "favCheck", "autoCheck", "kickIndex", "kickChatDetect", "twitchEmbedProbe", "kickPolicy", "twitchEmbedStart", "twitchChatFrame", "watcherSeen", "twitchEmbedTrail",
 ];
 
 async function clearCache() {
@@ -1533,13 +1533,44 @@ async function noteKickSeen() {
   const { watcherSeen } = await chrome.storage.local.get("watcherSeen");
   if (!watcherSeen || Date.now() - watcherSeen.kickAt > 120_000) await chrome.storage.local.set({ watcherSeen: { kickAt: Date.now() } });
 }
-async function recordEmbed(d, result) {
-  if (result.verdict === "redirect" || result.verdict === "aborted") return;
-  let u;
-  try { u = new URL(d.url); } catch (e) { return; }
-  const m = /^\/embed\/([^/]+)\/chat$/.exec(u.pathname);
-  if (!m) return;
-  const probe = { at: Date.now(), channel: decodeURIComponent(m[1]).toLowerCase(), parent: u.searchParams.get("parent") || "", type: d.type || "", ...result };
+// The whole story of ONE chat frame request. It can be redirected (by Twitch, or by another extension), answered, aborted or fail, and
+// a redirect can lead anywhere on twitch.tv: a request keeps the same requestId through all of it, so we follow that, not the address.
+// (An earlier version ignored redirects and aborts as "not results", which made them look like "nothing came back".)
+const trails = new Map(); // requestId -> { at, requestId, channel, parent, hops: [...] }
+const FRAME_FILTER = { urls: ["https://www.twitch.tv/*"], types: ["sub_frame"] };
+const clip = (s, n = 140) => String(s || "").slice(0, n);
+const shortUrl = (u) => clip(String(u || "").replace(/^https:\/\/www\.twitch\.tv/, ""));
+const chatChannelOf = (url) => { try { const m = /^\/embed\/([^/]+)\/chat$/.exec(new URL(url).pathname); return m ? decodeURIComponent(m[1]).toLowerCase() : null; } catch (e) { return null; } };
+let trailTimer = null;
+function saveTrail(t) {
+  clearTimeout(trailTimer);
+  trailTimer = setTimeout(() => { try { chrome.storage.local.set({ twitchEmbedTrail: t }); } catch (e) { /* the worker is going away */ } }, 60);
+}
+function startTrail(d) {
+  const channel = chatChannelOf(d.url);
+  if (!channel) return null;
+  let parent = "";
+  try { parent = new URL(d.url).searchParams.get("parent") || ""; } catch (e) { /* none */ }
+  const t = { at: Date.now(), requestId: d.requestId, channel, parent, hops: [{ ev: "request", url: shortUrl(new URL(d.url).pathname + new URL(d.url).search) }] };
+  trails.set(d.requestId, t);
+  if (trails.size > 20) trails.delete(trails.keys().next().value);
+  saveTrail(t);
+  return t;
+}
+function trailHop(d, hop) {
+  const t = trails.get(d.requestId);
+  if (!t) return null;
+  if (t.hops.length < 12) t.hops.push(hop);
+  saveTrail(t);
+  return t;
+}
+async function recordEmbed(d, result, t) {
+  if (result.verdict === "redirect" || result.verdict === "aborted") return; // not the end: they're in the trail
+  const channel = t ? t.channel : chatChannelOf(d.url);
+  if (!channel) return;
+  let parent = t ? t.parent : "";
+  if (!t) { try { parent = new URL(d.url).searchParams.get("parent") || ""; } catch (e) { /* none */ } }
+  const probe = { at: Date.now(), channel, parent, type: d.type || "", ...result };
   await chrome.storage.local.set({ twitchEmbedProbe: probe });
   if (d.tabId >= 0 && chrome.tabs && chrome.tabs.sendMessage) { // tell that Kick page, so its panel can say what happened
     try { chrome.tabs.sendMessage(d.tabId, { type: "TWITCH_EMBED_RESULT", channel: probe.channel, verdict: probe.verdict, status: probe.status || 0 }).catch(() => {}); } catch (e) { /* the page has gone */ }
@@ -1604,15 +1635,42 @@ syncCoepFix(); // after a browser restart
 
 if (chrome.webRequest && chrome.webRequest.onHeadersReceived) {
   const parentOf = (url) => { try { return new URL(url).searchParams.get("parent") || ""; } catch (e) { return ""; } };
-  // Every request type for the chat address: if Chrome files the frame under another type we still see it.
+  // Every request type for the chat address: if Chrome files the frame under another type we still see it start.
   const EMBED_FILTER = { urls: ["https://www.twitch.tv/embed/*"] };
   const guard = (fn) => (d) => { try { const r = fn(d); if (r && r.catch) r.catch(reportWatcherError); } catch (e) { reportWatcherError(e); } };
-  if (chrome.webRequest.onBeforeRequest) chrome.webRequest.onBeforeRequest.addListener(guard(noteEmbedStart), EMBED_FILTER);
+  // Only requests that belong to a chat frame we're following (or that are the chat address itself) are looked at; every other frame
+  // request to www.twitch.tv is ignored without being recorded.
+  // The chat address itself is read from the address; a later hop (after a redirect) is matched by its request id.
+  const mine = (d) => (chatChannelOf(d.url) ? { channel: chatChannelOf(d.url), parent: parentOf(d.url), hops: null } : trails.get(d.requestId) || null);
+  if (chrome.webRequest.onBeforeRequest) chrome.webRequest.onBeforeRequest.addListener(guard((d) => { startTrail(d); return noteEmbedStart(d); }), EMBED_FILTER);
+  // Chrome reports a redirect twice: as an answer (HTTP 30x, with a Location) and as "redirected to". Keep it as ONE step either way round.
+  const lastHop = (d) => { const t = trails.get(d.requestId); return t && t.hops[t.hops.length - 1]; };
+  if (chrome.webRequest.onBeforeRedirect) chrome.webRequest.onBeforeRedirect.addListener(guard((d) => {
+    const last = lastHop(d);
+    if (last && last.ev === "response" && last.status === d.statusCode) trails.get(d.requestId).hops.pop(); // the answer we already noted is this redirect
+    if (last && last.ev === "redirect" && last.status === d.statusCode && last.to === clip(d.redirectUrl)) return;
+    trailHop(d, { ev: "redirect", status: d.statusCode, from: shortUrl(d.url), to: clip(d.redirectUrl), cache: Boolean(d.fromCache) });
+  }), FRAME_FILTER, ["responseHeaders"]);
   chrome.webRequest.onHeadersReceived.addListener(guard(async (d) => {
+    const t = mine(d);
+    if (!t) return;
+    const seen = embedSeen(d.statusCode, d.responseHeaders);
+    const last = lastHop(d);
+    const alreadyNoted = last && last.ev === "redirect" && last.status === d.statusCode; // the redirect event came first
+    if (!alreadyNoted) trailHop(d, { ev: "response", url: shortUrl(d.url), status: d.statusCode, xfo: seen.xfo, frameAncestors: seen.frameAncestors, coep: seen.coep, corp: seen.corp, location: seen.location });
     const { kickPolicy } = await chrome.storage.local.get("kickPolicy");
-    await recordEmbed(d, { ...analyzeEmbedResponse({ status: d.statusCode, headers: d.responseHeaders, parent: parentOf(d.url), kickPolicy }), seen: embedSeen(d.statusCode, d.responseHeaders) });
-  }), EMBED_FILTER, ["responseHeaders"]);
-  chrome.webRequest.onErrorOccurred.addListener(guard((d) => recordEmbed(d, analyzeEmbedError(d.error))), EMBED_FILTER);
+    // The END of the road is judged wherever it ended up (after redirects, not only on /embed/), for the page the chat was asked for.
+    await recordEmbed(d, { ...analyzeEmbedResponse({ status: d.statusCode, headers: d.responseHeaders, parent: t.parent, kickPolicy }), seen }, t);
+  }), FRAME_FILTER, ["responseHeaders"]);
+  chrome.webRequest.onErrorOccurred.addListener(guard((d) => {
+    const t = mine(d);
+    if (!t) return;
+    trailHop(d, { ev: "error", error: clip(d.error, 80) });
+    return recordEmbed(d, analyzeEmbedError(d.error), t);
+  }), FRAME_FILTER);
+  if (chrome.webRequest.onCompleted) chrome.webRequest.onCompleted.addListener(guard((d) => {
+    trailHop(d, { ev: "done", status: d.statusCode, cache: Boolean(d.fromCache) });
+  }), FRAME_FILTER);
   // Kick's own page (just its policy headers, nothing else about it)
   chrome.webRequest.onHeadersReceived.addListener(guard((d) => {
     let host = ""; try { host = new URL(d.url).hostname; } catch (e) { return; }

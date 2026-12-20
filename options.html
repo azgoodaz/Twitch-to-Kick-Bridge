@@ -425,7 +425,9 @@
         Kick sends that header, and only for Twitch's chat frame on Kick pages, the extension adds the two opt-in headers to Twitch's response (Chrome's
         declarativeNetRequest permission). It changes nothing else, and removes the change if you turn Show Twitch Chat off.</li>
       <li><b>If Full chat is blank:</b> the extension is allowed to <i>watch</i> (never change) how Twitch answers that one chat frame, using
-        Chrome's webRequest permission on www.twitch.tv/embed pages only. If Twitch, an ad or privacy blocker, or the browser stops the frame,
+        Chrome's webRequest permission. It follows that frame's request through any redirects and records each step (the address, the answer's code and
+        the few headers that decide whether it may be framed). Other frame requests to www.twitch.tv are looked at only to see whether they belong to it,
+        and nothing about them is recorded. If Twitch, an ad or privacy blocker, or the browser stops the frame,
         the panel says so, with Pop out and Basic chat. Settings → Diagnostics shows what Twitch and Kick answered, and a “Not loading? See why” link under Full chat opens it.</li>
       <li><b>Pop out</b> opens the chat in its own window (in Twitch's own style, Twitch's pop-out chat, where login always works). It's also offered if Kick's page doesn't allow the frame.</li>
       <li><b>What it shows:</b> messages with names, colours, emotes and badges, and your own messages as you send them (including
