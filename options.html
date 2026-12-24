@@ -25,6 +25,12 @@
     .arow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; margin-top: 8px; }
     .arow .who { min-width: 130px; flex: 1 1 130px; }
     .arow input { flex: 2 1 150px; min-width: 120px; margin: 0; }
+    #updState.new { color: var(--live-ink, #0a7d36); font-weight: 600; }
+    #updState.ok { color: var(--muted); }
+    #updState.warn { color: var(--suspect-ink, #b45309); font-weight: 600; }
+    .upd-notes { white-space: pre-wrap; max-height: 160px; overflow-y: auto; font-size: 12px; color: var(--muted); border-left: 3px solid var(--border); padding: 2px 10px; margin: 8px 0; }
+    .upd-warn { border: 1px solid var(--suspect-ink, #b45309); border-radius: 8px; padding: 8px 12px; margin: 8px 0; font-size: 12px; }
+    .upd-warn ul { margin: 6px 0 6px 18px; padding: 0; }
     .arow a { color: var(--link); font-size: 13px; white-space: nowrap; }
     .arow .st { flex: 1 1 100%; font-size: 12px; color: var(--muted); }
     .arow .st.live { color: var(--live-ink, #0a7d36); font-weight: 600; }
@@ -65,7 +71,6 @@
   <small>Credentials are stored locally in this browser profile (dev/testing use).</small>
 
   <div class="tabs" role="tablist" aria-label="Settings sections">
-    <button class="tab" role="tab" id="tab-about" data-tab="about" aria-controls="panel-about" aria-selected="false" tabindex="-1">About / Info</button>
     <button class="tab" role="tab" id="tab-general" data-tab="general" aria-controls="panel-general" aria-selected="true" tabindex="0">General</button>
     <button class="tab" role="tab" id="tab-connections" data-tab="connections" aria-controls="panel-connections" aria-selected="false" tabindex="-1">Connections</button>
     <button class="tab" role="tab" id="tab-keys" data-tab="keys" aria-controls="panel-keys" aria-selected="false" tabindex="-1">API keys</button>
@@ -74,6 +79,7 @@
     <button class="tab" role="tab" id="tab-aliases" data-tab="aliases" aria-controls="panel-aliases" aria-selected="false" tabindex="-1">Usernames</button>
     <button class="tab" role="tab" id="tab-backup" data-tab="backup" aria-controls="panel-backup" aria-selected="false" tabindex="-1">Backup</button>
     <button class="tab" role="tab" id="tab-diagnostics" data-tab="diagnostics" aria-controls="panel-diagnostics" aria-selected="false" tabindex="-1">Diagnostics</button>
+    <button class="tab" role="tab" id="tab-about" data-tab="about" aria-controls="panel-about" aria-selected="false" tabindex="-1">About / Info</button>
   </div>
 
   <section role="tabpanel" id="panel-general" aria-labelledby="tab-general">
@@ -148,6 +154,28 @@
     <div class="next-head" id="nextHeadline"></div>
     <div class="bar" id="nextBar" hidden><div id="nextFill"></div></div>
     <small id="nextSub"></small>
+  </div>
+
+  <h2>Updates</h2>
+  <small>Looks at this project's <a id="updReleases" href="https://github.com/azgoodaz/Twitch-to-Kick-Bridge/releases" target="_blank" rel="noopener">releases on GitHub</a>
+    only when you click the button, and never on its own.</small>
+  <div class="conn">
+    <div><strong id="updVersion">Installed: …</strong><br><small id="updState" aria-live="polite">Not checked yet</small></div>
+    <div class="btns">
+      <button id="updCheck" class="secondary">Check for updates</button>
+      <button id="updInstall" hidden>Update now</button>
+      <button id="updApply" hidden>Choose folder and install</button>
+    </div>
+  </div>
+  <div id="updDetail" hidden>
+    <p id="updNotes" class="upd-notes"></p>
+    <div id="updChangesBox" class="upd-warn" hidden>
+      <strong>This version asks for more than the one you have:</strong>
+      <ul id="updChanges"></ul>
+      <small>Chrome won't ask you about these when an unpacked extension is updated, so only install it if you expected them.</small>
+    </div>
+    <p><small><a id="updRelease" href="https://github.com/azgoodaz/Twitch-to-Kick-Bridge/releases" target="_blank" rel="noopener">See the release on GitHub</a>
+      · <a id="updZip" href="https://github.com/azgoodaz/Twitch-to-Kick-Bridge/releases" target="_blank" rel="noopener" hidden>Download the zip yourself</a></small></p>
   </div>
   </section>
 
@@ -436,6 +464,26 @@
   </details>
 
   <details>
+    <summary>Updates</summary>
+    <p><b>Check for updates</b> (Settings → General) asks GitHub for the newest release of this project, only when you click it, and compares its version
+      with yours. If yours is the same or newer, nothing happens. If a newer one exists you can press <b>Update now</b>.</p>
+    <ul>
+      <li>Chrome never lets an extension replace its own files, so an unpacked extension is updated in two clicks: the extension downloads and
+        <b>checks</b> the new version (it must be this extension, newer than yours, complete, and from this project's GitHub releases), then you
+        <b>choose the folder</b> the extension is loaded from (Chrome asks permission to write to it) and the files are written there.</li>
+      <li>If anything fails part-way, the files already written are put back as they were. When it finishes, the extension reloads itself; your settings,
+        corrections and favorites are kept.</li>
+      <li>If the new version asks for more permissions, sites or access than yours, they are listed first, because Chrome won't ask you about them
+        for an unpacked extension.</li>
+      <li>The first time, Chrome asks whether this extension may reach <b>github.com, api.github.com, objects.githubusercontent.com,
+        release-assets.githubusercontent.com and codeload.github.com</b> (optional permissions, asked for only when you press Update now).
+        Checking alone needs none of that. Nothing about you is sent to GitHub.</li>
+      <li>Prefer to do it by hand? <b>Download the zip yourself</b> opens the release; unzip it over the extension's folder and press the reload
+        button on its card in chrome://extensions.</li>
+    </ul>
+  </details>
+
+  <details>
     <summary>Kick usernames you set</summary>
     <p>Kick channels are first matched by username, which is wrong when a streamer uses different names (loochytv on Twitch, loochy on Kick). In the
       popup, <b>Not them</b> asks for their real Kick username, and a streamer shown as not on Kick has a <b>Kick name</b> action. Settings → Usernames lists
@@ -501,5 +549,6 @@
   </section>
 
   <script src="options.js"></script>
+  <script src="updater.js"></script>
 </body>
 </html>

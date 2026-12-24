@@ -6,7 +6,14 @@
   <link rel="stylesheet" href="theme.css">
   <script src="theme.js"></script>
   <style>
-    body { width: 380px; margin: 0; font: 13px/1.4 system-ui, sans-serif; }
+    /* ONE scrollbar: the streamer list's. A popup can't be taller than 600 px; if the page is, Chrome adds a scrollbar of its own on top of the
+       list's. So the page is capped at 600 and never scrolls itself; the list takes whatever height is left under the header, search box and status bar. */
+    html { max-height: 600px; overflow: hidden; }
+    body { width: 380px; max-height: 600px; margin: 0; display: flex; flex-direction: column; overflow: hidden; font: 13px/1.4 system-ui, sans-serif; }
+    header, #message, #connect { flex: none; }
+    #list { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+    #list[hidden] { display: none; }
+    #searchWrap, #bar, #noMatch { flex: none; }
     header { display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; border-bottom: 1px solid var(--border); box-shadow: inset 0 -1px 0 var(--accent-line); }
     header strong { font-size: 14px; }
     .hdr-right { display: flex; align-items: center; }
@@ -24,7 +31,7 @@
     @keyframes kb-spin { to { transform: rotate(360deg); } }
     @keyframes kb-pulse { 50% { opacity: .35; } }
     @media (prefers-reduced-motion: reduce) { #refresh.spinning .ico { animation: kb-pulse 1.2s ease-in-out infinite; } }
-    #rows { list-style: none; margin: 0; padding: 0; max-height: 460px; overflow-y: auto; }
+    #rows { list-style: none; margin: 0; padding: 0; flex: 1 1 auto; min-height: 0; overflow-y: auto; }
     .row { display: flex; align-items: center; gap: 10px; padding: 7px 12px; border-top: 1px solid var(--border-soft); }
     .row img { border-radius: 50%; flex: none; background: var(--placeholder); } /* the grey circle shown until the picture arrives */
     .mid { flex: 1; min-width: 0; display: flex; flex-direction: column; }

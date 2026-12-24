@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Twitch → Kick Bridge",
-  "version": "0.3.1",
+  "version": "0.9.0",
   "description": "Shows a Kick profile button on Twitch channels when the streamer is also on Kick.",
   "permissions": [
     "storage",
@@ -74,5 +74,12 @@
         "https://www.kick.com/*"
       ]
     }
+  ],
+  "optional_host_permissions": [
+    "https://github.com/*",
+    "https://api.github.com/*",
+    "https://objects.githubusercontent.com/*",
+    "https://release-assets.githubusercontent.com/*",
+    "https://codeload.github.com/*"
   ]
 }
