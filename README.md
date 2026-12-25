@@ -1,6 +1,8 @@
 # Twitch to Kick Bridge
 
-Steam users have a lot of games, but no where to start. Why not have a wheel choose for you?
+Follow your Twitch streamer on the Kick platform in a simple click. This extension shows a Kick profile button on Twitch channel(s) when the streamer is also on Kick (a great tool to find/support multi-streamers). 
+
+An extension like this wasn't available, and let's face it... It's hard to know what streamers are using Kick or not. Favorite your streamer and get notified.
 
 Steps:
 
